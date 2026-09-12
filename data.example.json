@@ -1,0 +1,66 @@
+{
+  "version": 2,
+  "groups": [
+    "扫描器",
+    "POC",
+    "资料"
+  ],
+  "items": [
+    {
+      "id": "sample000001",
+      "name": "Nuclei",
+      "type": "tool",
+      "category": "扫描器",
+      "tags": ["扫描", "模板"],
+      "desc": "基于 YAML 模板的快速漏洞扫描器",
+      "url": "https://github.com/projectdiscovery/nuclei",
+      "path": "C:\\Tools\\nuclei\\nuclei.exe",
+      "cmd": "nuclei -u {target}",
+      "icon": "",
+      "favorite": true,
+      "added": "2026-01-01"
+    },
+    {
+      "id": "sample000002",
+      "name": "sqlmap",
+      "type": "tool",
+      "category": "扫描器",
+      "tags": ["注入", "数据库"],
+      "desc": "自动化 SQL 注入检测与利用",
+      "url": "https://sqlmap.org/",
+      "path": "C:\\Tools\\sqlmap\\sqlmap.py",
+      "cmd": "",
+      "icon": "",
+      "favorite": false,
+      "added": "2026-01-01"
+    },
+    {
+      "id": "sample000003",
+      "name": "示例 PoC 脚本",
+      "type": "poc",
+      "category": "POC",
+      "tags": ["RCE"],
+      "desc": "把自己的批量检测脚本放这里，命令里的 {target} 会在运行时问你要填什么",
+      "url": "",
+      "path": "C:\\Tools\\poc\\demo",
+      "cmd": "python main.py",
+      "icon": "",
+      "favorite": false,
+      "added": "2026-01-01"
+    },
+    {
+      "id": "sample000004",
+      "name": "PayloadsAllTheThings",
+      "type": "link",
+      "category": "资料",
+      "tags": ["Payload", "备忘"],
+      "desc": "各类漏洞的 payload 与绕过技巧合集",
+      "url": "https://github.com/swisskyrepo/PayloadsAllTheThings",
+      "path": "",
+      "cmd": "",
+      "icon": "",
+      "favorite": false,
+      "added": "2026-01-01"
+    }
+  ]
+}

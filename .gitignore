@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 用户数据与本机偏好，不进版本库（首次运行会自动生成）
+config.json
+data.json
+*.json.tmp
+
+# 背景素材是个人文件，只保留说明
+backgrounds/*
+!backgrounds/README.txt
+
+# 给本机 Claude Code 的说明，不进版本库
+CLAUDE.md
+
+.idea/
+.vscode/
+.DS_Store
