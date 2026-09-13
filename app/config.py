@@ -7,7 +7,9 @@ import os
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parent.parent
+from . import app_root
+
+ROOT = app_root()
 CONFIG_FILE = ROOT / "config.json"
 BACKGROUNDS_DIR = ROOT / "backgrounds"
 

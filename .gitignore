@@ -16,6 +16,10 @@ backgrounds/*
 # 给本机 Claude Code 的说明，不进版本库
 CLAUDE.md
 
+# 打包产物
+dist/
+build.log
+
 .idea/
 .vscode/
 .DS_Store

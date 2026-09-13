@@ -11,7 +11,9 @@ from datetime import date
 from pathlib import Path
 from typing import Iterable, Optional
 
-ROOT = Path(__file__).resolve().parent.parent
+from . import app_root
+
+ROOT = app_root()
 DATA_FILE = ROOT / "data.json"
 
 # 条目类型 -> 中文标签
