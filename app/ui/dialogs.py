@@ -28,7 +28,7 @@ from qfluentwidgets import (
     ToolButton,
 )
 
-from ..services import fetch_metadata, normalize_url
+from ..services import default_command, fetch_metadata, normalize_url
 from ..store import TYPES, Item
 from .card import MUTED_TEXT
 
@@ -151,10 +151,27 @@ class ItemDialog(MessageBoxBase):
         row += 1
 
         self.cmd_edit = LineEdit(self)
-        self.cmd_edit.setPlaceholderText("可选。留空则直接启动上面的路径，{target} 会在运行时询问")
+        # 占位文字别写太长：QLineEdit 会按它算自然宽度，把整个对话框撑开
+        self.cmd_edit.setPlaceholderText("留空 = 按路径自动识别")
         self.cmd_edit.setClearButtonEnabled(True)
         grid.addWidget(label("命令"), row, 0)
         grid.addWidget(self.cmd_edit, row, 1, 1, 2)
+        row += 1
+
+        self.cwd_edit = LineEdit(self)
+        # 占位文字别写太长：QLineEdit 会按它算自然宽度，把整个对话框撑开
+        self.cwd_edit.setPlaceholderText("留空则用「路径」所在目录")
+        self.cwd_edit.setClearButtonEnabled(True)
+        self.cwd_btn = PushButton("浏览", self)
+        self.cwd_btn.setFixedWidth(70)
+        self.cwd_btn.clicked.connect(self._pick_cwd)
+        grid.addWidget(label("工作目录"), row, 0)
+        grid.addWidget(self.cwd_edit, row, 1)
+        grid.addWidget(self.cwd_btn, row, 2)
+        row += 1
+
+        self.terminal_check = CheckBox("在 cmd 窗口中运行", self)
+        grid.addWidget(self.terminal_check, row, 1, 1, 2)
         row += 1
 
         self.desc_edit = LineEdit(self)
@@ -171,9 +188,13 @@ class ItemDialog(MessageBoxBase):
         self.viewLayout.addLayout(grid)
 
         hint = CaptionLabel(
-            "提示：网址与路径可以只填一个；两个都填时优先按「命令 → 路径 → 网址」执行。", self
+            "提示：启动优先级是「命令 → 路径 → 网址」。命令留空时会按路径自动识别"
+            "解释器（python / node / java -jar 等），要带参数就一并写在命令里。"
+            "跑脚本时勾选「在 cmd 窗口中运行」才看得到输出。",
+            self,
         )
         hint.setTextColor(*MUTED_TEXT)
+        hint.setWordWrap(True)  # 不换行的话这段文字会把对话框撑宽
         self.viewLayout.addWidget(hint)
 
     def _fill(self, item: Item | None) -> None:
@@ -190,9 +211,29 @@ class ItemDialog(MessageBoxBase):
         self.tags_edit.setText(", ".join(item.tags))
         self.url_edit.setText(item.url)
         self.path_edit.setText(item.path)
-        self.cmd_edit.setText(item.cmd)
+        self.cmd_edit.setText(self._effective_command(item))
+        self.cwd_edit.setText(item.cwd)
+        self.terminal_check.setChecked(item.terminal)
         self.desc_edit.setText(item.desc)
         self.fav_check.setChecked(item.favorite)
+
+    @staticmethod
+    def _effective_command(item: Item) -> str:
+        """算出该显示在「命令」里的内容。
+
+        「参数」字段已经去掉了（它和「命令」功能重合，只是命令的后缀），
+        但老条目里可能还存着值。直接在界面上无视它，会让显示的命令和实际
+        执行的对不上，所以这里并进去，让用户看到真正会跑的东西。
+        """
+        cmd = item.cmd.strip()
+        extra = item.args.strip()
+        if not extra:
+            return cmd
+        if not cmd:
+            # 命令原本留空，靠自动识别解释器；光有参数拼不出完整命令，
+            # 先把识别结果固化下来
+            cmd = default_command(item.path)
+        return f"{cmd} {extra}".strip()
 
     # ---------- 交互 ----------
 
@@ -232,6 +273,14 @@ class ItemDialog(MessageBoxBase):
         folder = QFileDialog.getExistingDirectory(self, "选择文件夹", start)
         if folder:
             self.path_edit.setText(str(Path(folder)))
+
+    def _pick_cwd(self) -> None:
+        start = self.cwd_edit.text().strip()
+        if not start or not Path(start).is_dir():
+            start = str(Path.home())
+        folder = QFileDialog.getExistingDirectory(self, "选择工作目录", start)
+        if folder:
+            self.cwd_edit.setText(str(Path(folder)))
 
     def _on_fetch(self) -> None:
         url = self.url_edit.text().strip()
@@ -313,6 +362,9 @@ class ItemDialog(MessageBoxBase):
             url=normalize_url(self.url_edit.text()) if self.url_edit.text().strip() else "",
             path=self.path_edit.text().strip(),
             cmd=self.cmd_edit.text().strip(),
+            args="",  # 字段已从界面去掉；老值在 _fill 时并进了命令
+            cwd=self.cwd_edit.text().strip(),
+            terminal=self.terminal_check.isChecked(),
             favorite=self.fav_check.isChecked(),
         )
 

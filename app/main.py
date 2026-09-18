@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication
 from . import APP_NAME, APP_VERSION
 from .config import Config
 from .store import Store
-from .ui.window import create_window
+from .ui.window import create_window, make_app_icon
 
 PREFERRED_FONTS = (
     "Microsoft YaHei UI",
@@ -54,14 +54,35 @@ def _pick_font() -> QFont:
     return QFont("", 9)
 
 
+def _set_app_user_model_id() -> None:
+    """告诉 Windows 这是一个独立的应用，别归到 python.exe 名下。
+
+    不设的话，从源码跑时任务栏会把窗口算作 Python 的，图标显示的是 Python 那个，
+    而不是我们自己的。必须在创建 QApplication 之前调用。
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "NaiLuo003.PointerToolbox"
+        )
+    except (AttributeError, OSError):
+        pass
+
+
 def main() -> int:
     _install_crash_log()
+    _set_app_user_model_id()
 
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
     app.setFont(_pick_font())
+    # 设在应用上，任务栏才认；只设在窗口上有些情况下不生效
+    app.setWindowIcon(make_app_icon())
 
     config = Config()
     store = Store()

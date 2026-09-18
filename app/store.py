@@ -41,6 +41,9 @@ class Item:
     url: str = ""
     path: str = ""
     cmd: str = ""
+    args: str = ""             # 已废弃，并进 cmd 了；留着只为读得懂老数据
+    cwd: str = ""              # 工作目录；留空则按 path 推断
+    terminal: bool = False     # 在 cmd 窗口里跑，便于看输出、能交互
     icon: str = ""
     favorite: bool = False
     added: str = ""

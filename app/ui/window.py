@@ -19,7 +19,7 @@ from qfluentwidgets import (
     setThemeColor,
 )
 
-from .. import APP_NAME
+from .. import APP_NAME, app_root
 from ..config import Config
 from ..store import Store
 from .background import BackgroundLayer, BackgroundManager
@@ -53,8 +53,25 @@ def _menu_action(text: str, parent, slot) -> QAction:
     return action
 
 
+APP_ICON_REL = "ico/icon.ico"
+
+
 def make_app_icon() -> QIcon:
-    """画一个简单的渐变图标，省得外挂资源文件。"""
+    """窗口与任务栏图标。
+
+    优先用 ico/icon.ico——打包后它在 exe 旁边（app_root() 指向那里），
+    源码运行时在项目根目录。读不到就退回现画的渐变方块。
+    """
+    custom = app_root() / APP_ICON_REL
+    if custom.is_file():
+        icon = QIcon(str(custom))
+        if not icon.isNull():
+            return icon
+    return _drawn_icon()
+
+
+def _drawn_icon() -> QIcon:
+    """没有图标文件时现画一个，省得界面上一片空白。"""
     size = 128
     pixmap = QPixmap(size, size)
     pixmap.fill(Qt.transparent)

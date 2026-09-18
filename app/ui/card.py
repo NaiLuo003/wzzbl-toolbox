@@ -324,7 +324,13 @@ class ItemCard(QFrame):
         for tag in item.tags[:3]:
             self.tag_row.insertWidget(self.tag_row.count() - 1, TagChip(tag, self._dark, self))
 
-        self.action_hint.setText("▶  启动" if item.is_local else "↗  打开")
+        if item.terminal:
+            # 提前告诉用户这一条会弹出控制台窗口
+            self.action_hint.setText("▶  终端启动")
+        elif item.is_local:
+            self.action_hint.setText("▶  启动")
+        else:
+            self.action_hint.setText("↗  打开")
 
     def _hint_color(self, emphasized: bool) -> str:
         """底部操作文字的颜色。

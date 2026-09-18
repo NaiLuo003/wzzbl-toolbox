@@ -20,6 +20,11 @@ CLAUDE.md
 dist/
 build.log
 
+# 崩溃日志（程序出错时写在程序旁边）
+error.log
+
+innosetup-output/
+
 .idea/
 .vscode/
 .DS_Store
