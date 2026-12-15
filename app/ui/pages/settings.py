@@ -123,6 +123,12 @@ class SettingsPage(QWidget):
         self._load_values()
         self._loading = False
 
+        # 滑块、取色器会连续触发很多次回调；配置先在内存更新，落盘防抖
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(260)
+        self._save_timer.timeout.connect(self.config.save)
+
         self.setStyleSheet("SettingsPage{background: transparent;}")
 
     # ---------- 构建 ----------
@@ -354,14 +360,16 @@ class SettingsPage(QWidget):
     def _on_color(self, color: QColor) -> None:
         if self._loading:
             return
-        self.config.set("themeColor", color.name())
+        self.config.set("themeColor", color.name(), save=False)
+        self._save_timer.start()
         self.window.apply_theme_color(color)
 
     def _on_card_opacity(self, value: int) -> None:
         self.opacity_value.setText(f"{value}%")
         if self._loading:
             return
-        self.config.set("cardOpacity", value / 100.0)
+        self.config.set("cardOpacity", value / 100.0, save=False)
+        self._save_timer.start()
         self.window.apply_card_theme()
 
     def _on_bg_mode(self, mode: str) -> None:
@@ -409,7 +417,11 @@ class SettingsPage(QWidget):
             mode = "video"
         elif suffix in IMAGE_SUFFIXES:
             mode = "image"
+        else:
+            self._toast("只支持图片或视频文件作为背景", warning=True)
+            return False
 
+        self._save_timer.stop()
         self.config.set_background(mode=mode, source=path)
         self.bg_name.setText(self._short_name(path))
         self.bg_seg.setCurrentItem(mode)
@@ -430,21 +442,26 @@ class SettingsPage(QWidget):
         self.dim_value.setText(f"{value}%")
         if self._loading:
             return
-        self.config.set_background(dim=value / 100.0)
+        self.config.set_background(save=False, dim=value / 100.0)
+        self._save_timer.start()
+        # 只重画遮罩，不重新解码/模糊背景图片（BackgroundManager 按签名缓存）
         self.window.apply_background()
 
     def _on_blur(self, value: int) -> None:
         self.blur_value.setText(str(value))
         if self._loading:
             return
-        self.config.set_background(blur=value)
+        self.config.set_background(save=False, blur=value)
+        self._save_timer.start()
         self._blur_timer.start()
 
     def _on_loop(self, checked: bool) -> None:
         if self._loading:
             return
-        self.config.set_background(loop=checked)
-        self.window.apply_background()
+        self.config.set_background(save=False, loop=checked)
+        self._save_timer.start()
+        # 只改播放器循环开关，不重新加载视频
+        self.window.set_background_loop(checked)
 
     def _sync_loop_enabled(self) -> None:
         self.loop_switch.setEnabled(self.config.background.get("mode") == "video")
@@ -452,7 +469,10 @@ class SettingsPage(QWidget):
     def _open_data_dir(self) -> None:
         import os
 
-        os.startfile(str(ROOT))  # noqa: S606
+        try:
+            os.startfile(str(ROOT))  # noqa: S606
+        except OSError as exc:
+            self._toast(f"打不开数据目录：{exc}", warning=True)
 
     def _import_bookmarks(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -479,6 +499,8 @@ class SettingsPage(QWidget):
             return
 
         self.window.store.add_many(fresh)
+        # 书签文件夹会变成新分组，导航栏得先同步
+        self.window.refresh_groups()
         self.window.refresh_all()
         self.refresh_stats()
 

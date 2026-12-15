@@ -50,6 +50,11 @@ class _FetchThread(QThread):
             self.fail.emit(str(exc))
 
 
+# 抓取线程不挂在对话框下面：用户点了「抓取」马上关掉对话框时，父对象析构
+# 会连带销毁仍在运行的 QThread，Qt 直接 abort。这里保活到线程自己跑完。
+_LIVE_THREADS: set[_FetchThread] = set()
+
+
 class ItemDialog(MessageBoxBase):
     """新增或编辑一条记录。item 为 None 时是新增。"""
 
@@ -207,6 +212,8 @@ class ItemDialog(MessageBoxBase):
         index = self.type_combo.findData(item.type)
         if index >= 0:
             self.type_combo.setCurrentIndex(index)
+        else:
+            self.type_combo.setText(item.type)
         self.category_combo.setText(item.category)
         self.tags_edit.setText(", ".join(item.tags))
         self.url_edit.setText(item.url)
@@ -293,11 +300,39 @@ class ItemDialog(MessageBoxBase):
         self.fetch_btn.setEnabled(False)
         self.fetch_btn.setText("抓取中")
 
-        self._thread = _FetchThread(url, self)
-        self._thread.done.connect(self._on_fetch_done)
-        self._thread.fail.connect(self._on_fetch_fail)
-        self._thread.finished.connect(self._reset_fetch_button)
-        self._thread.start()
+        thread = _FetchThread(url)
+        _LIVE_THREADS.add(thread)
+        thread.done.connect(self._on_fetch_done)
+        thread.fail.connect(self._on_fetch_fail)
+        thread.finished.connect(self._reset_fetch_button)
+
+        def _cleanup(t=thread):
+            _LIVE_THREADS.discard(t)
+            t.deleteLater()
+
+        thread.finished.connect(_cleanup)
+        self._thread = thread
+        thread.start()
+
+    def _detach_thread(self) -> None:
+        """对话框关闭时断开信号，线程在后台自己跑完再回收。"""
+        thread = self._thread
+        self._thread = None
+        if thread is None:
+            return
+        for signal, slot in (
+            (thread.done, self._on_fetch_done),
+            (thread.fail, self._on_fetch_fail),
+            (thread.finished, self._reset_fetch_button),
+        ):
+            try:
+                signal.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+
+    def done(self, result: int) -> None:
+        self._detach_thread()
+        super().done(result)
 
     def _reset_fetch_button(self) -> None:
         self.fetch_btn.setEnabled(True)
@@ -341,7 +376,7 @@ class ItemDialog(MessageBoxBase):
             return False
 
         if not name:
-            self.name_edit.setText(url or Path(path).name)
+            self.name_edit.setText(url or Path(path).name or path)
 
         self._collect()
         return True

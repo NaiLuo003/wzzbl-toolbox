@@ -12,12 +12,14 @@ from PySide6.QtCore import QObject, QRectF, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
     QImage,
+    QImageReader,
     QLinearGradient,
     QPainter,
     QPixmap,
 )
 from PySide6.QtWidgets import QGraphicsBlurEffect, QGraphicsPixmapItem, QGraphicsScene, QWidget
 
+from .. import app_root
 from ..config import Config
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".jfif"}
@@ -25,6 +27,12 @@ VIDEO_SUFFIXES = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".wmv", ".m4v", ".flv
 
 # 图片预缩放到窗口尺寸的多少倍（超过就缩小，省内存）
 _IMAGE_HEADROOM = 1.2
+
+
+def resolve_source(source: str) -> Path:
+    """解析背景文件路径。相对路径按程序根目录解析，换机器也能找到内置背景。"""
+    path = Path(source)
+    return path if path.is_absolute() else app_root() / path
 
 
 def _cover_source(src: QSize, dst: QSize) -> QRectF:
@@ -79,15 +87,34 @@ class BackgroundManager(QObject):
         self._player = None
         self._sink = None
         self._target_size = QSize(0, 0)
+        # 已加载签名：配置/尺寸没变时 apply() 直接跳过重读和重模糊
+        self._loaded_sig = None
+        self._raw_image: QImage | None = None
+        self._raw_key = None
+        self._blur_key = None
 
     # ---------- 加载 ----------
 
     def apply(self, target_size: QSize) -> None:
-        """按当前配置（重新）加载背景。"""
+        """按当前配置（重新）加载背景。
+
+        只改了遮罩强度（dim）或重复 apply 时，签名不变，这里不会重新读盘、
+        重新解码或重新模糊——拖滑块时不会卡顿。
+        """
         self._target_size = target_size
         cfg = self.config.background
         mode = cfg.get("mode", "color")
         source = cfg.get("source", "")
+        blur = int(cfg.get("blur", 0) or 0)
+
+        limit = self._image_limit(target_size)
+        if mode == "image":
+            sig = (mode, source, blur, limit.width(), limit.height())
+        else:
+            sig = (mode, source)
+        if self._loaded_sig == sig and not self.error:
+            self.changed.emit()
+            return
 
         self._teardown_player()
         self.image = None
@@ -95,37 +122,73 @@ class BackgroundManager(QObject):
         self.error = ""
 
         if mode == "image" and source:
-            self._load_image(source)
+            self._load_image(source, limit, blur)
         elif mode == "video" and source:
             self._load_video(source, cfg)
 
+        if self.error:
+            self._loaded_sig = None
+        else:
+            self._loaded_sig = sig
         self.changed.emit()
 
-    def _load_image(self, source: str) -> None:
-        path = Path(source)
-        if not path.exists():
+    @staticmethod
+    def _image_limit(target_size: QSize) -> QSize:
+        return QSize(
+            int(max(target_size.width(), 1280) * _IMAGE_HEADROOM),
+            int(max(target_size.height(), 720) * _IMAGE_HEADROOM),
+        )
+
+    def _load_image(self, source: str, limit: QSize, radius: int) -> None:
+        path = resolve_source(source)
+        if not path.is_file():
             self.error = f"找不到背景图片：{path}"
             return
 
-        img = QImage(str(path))
-        if img.isNull():
-            self.error = f"无法解码这张图片：{path.name}"
+        raw_key = (str(path), limit.width(), limit.height())
+        if self._raw_image is None or self._raw_key != raw_key:
+            img = self._read_image(path, limit)
+            if img.isNull():
+                self.error = f"无法解码这张图片：{path.name}"
+                return
+            self._raw_image = img
+            self._raw_key = raw_key
+            self._blur_key = None
+
+        blur_key = (raw_key, radius)
+        if self._blur_key == blur_key and self.image is not None:
             return
+        self.image = blur_image(self._raw_image, radius) if radius else self._raw_image
+        self._blur_key = blur_key
 
-        # 预缩放，避免超大图常驻内存
-        limit = QSize(
-            int(max(self._target_size.width(), 1280) * _IMAGE_HEADROOM),
-            int(max(self._target_size.height(), 720) * _IMAGE_HEADROOM),
-        )
-        if img.width() > limit.width() or img.height() > limit.height():
-            img = img.scaled(limit, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-
-        radius = int(self.config.background.get("blur", 0) or 0)
-        self.image = blur_image(img, radius) if radius else img
+    @staticmethod
+    def _read_image(path: Path, limit: QSize) -> QImage:
+        """用 QImageReader 边解码边缩小，避免超大图整张进内存再缩放。"""
+        reader = QImageReader(str(path))
+        reader.setAutoTransform(True)
+        size = reader.size()
+        if size.isValid() and size.width() > 0 and size.height() > 0:
+            if size.width() > limit.width() or size.height() > limit.height():
+                scale = min(limit.width() / size.width(), limit.height() / size.height())
+                reader.setScaledSize(
+                    QSize(
+                        max(1, round(size.width() * scale)),
+                        max(1, round(size.height() * scale)),
+                    )
+                )
+        img = reader.read()
+        if img.isNull():
+            # 某些少见格式 reader 预读尺寸失败，退回普通解码
+            img = QImage(str(path))
+            if not img.isNull() and (
+                img.width() > limit.width() or img.height() > limit.height()
+            ):
+                img = img.scaled(limit, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        return img
 
     def _load_video(self, source: str, cfg: dict) -> None:
-        path = Path(source)
-        if not path.exists():
+        path = resolve_source(source)
+        if not path.is_file():
             self.error = f"找不到背景视频：{path}"
             return
 
@@ -144,20 +207,34 @@ class BackgroundManager(QObject):
             lambda *_: setattr(self, "error", "视频播放失败，请换一个文件或格式")
         )
 
-        if cfg.get("loop", True):
-            try:
-                self._player.setLoops(QMediaPlayer.Infinite)
-            except (AttributeError, TypeError):
-                pass
-
+        self._apply_loop(bool(cfg.get("loop", True)))
         self._player.setSource(path.as_uri())
         self._player.play()
 
+    def _apply_loop(self, loop: bool) -> None:
+        if self._player is None:
+            return
+        try:
+            from PySide6.QtMultimedia import QMediaPlayer
+
+            self._player.setLoops(QMediaPlayer.Infinite if loop else 1)
+        except (ImportError, AttributeError, TypeError):
+            pass
+
+    def set_loop(self, loop: bool) -> None:
+        """只改循环开关，不重新加载视频（从头播放）。"""
+        self._apply_loop(loop)
+
     def _teardown_player(self) -> None:
         if self._player is not None:
-            self._player.stop()
-            self._player.setSource(QUrl())
+            try:
+                self._player.stop()
+                self._player.setSource(QUrl())
+            except RuntimeError:
+                pass
             self._player.deleteLater()
+        if self._sink is not None:
+            self._sink.deleteLater()
         self._player = None
         self._sink = None
 

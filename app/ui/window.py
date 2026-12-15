@@ -2,9 +2,8 @@
 """主窗口：FluentWindow + 自绘背景层。"""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QAction, QColor, QIcon, QLinearGradient, QPainter, QPixmap
-from PySide6.QtWidgets import QApplication
 from qfluentwidgets import (
     FluentIcon,
     InfoBar,
@@ -18,8 +17,9 @@ from qfluentwidgets import (
     setTheme,
     setThemeColor,
 )
+from PySide6.QtWidgets import QApplication
 
-from .. import APP_NAME, app_root
+from .. import APP_TITLE, app_root
 from ..config import Config
 from ..store import Store
 from .background import BackgroundLayer, BackgroundManager
@@ -101,10 +101,20 @@ class MainWindow(FluentWindow):
         super().__init__(parent)
         self.store = store
         self.config = config
+        self._last_bg_error = ""
 
         size = config.get("window", {})
-        self.resize(int(size.get("width", 1340)), int(size.get("height", 880)))
-        self.setWindowTitle(APP_NAME)
+        width = int(size.get("width", 1340))
+        height = int(size.get("height", 880))
+        # 窗口尺寸不能超过当前屏幕可用区域：1080p@125% 时逻辑高度只有 816，
+        # 默认的 880 会把窗口底部顶到任务栏下面
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            width = min(width, max(900, available.width() - 20))
+            height = min(height, max(600, available.height() - 20))
+        self.resize(width, height)
+        self.setWindowTitle(APP_TITLE)
         self.setWindowIcon(make_app_icon())
 
         # 背景交给我们自己画，关掉系统的 Mica
@@ -151,32 +161,58 @@ class MainWindow(FluentWindow):
 
         self.stackedWidget.currentChanged.connect(lambda _: self._sync_background())
 
+        # qfluentwidgets 默认以收起状态启动导航栏，分组名和页面名全看不见。
+        # 窗口够宽时先展开；窗口窄于阈值时 panel 的 resize 事件仍会自动收起。
+        panel = getattr(self.navigationInterface, "panel", None)
+        if panel is not None:
+            panel.expand(False)
+
     # ---------- 分组 ----------
 
     def _all_library_pages(self):
         yield from self.library_pages
         yield from self.group_pages.values()
 
-    def refresh_groups(self) -> None:
-        """按最新的分组列表整块重建导航栏分组区。
+    def refresh_groups(self, select_group: str = "") -> None:
+        """按最新的分组列表同步导航栏分组区。
 
-        分组会随条目的分类增删而变化（import/新增/改名都可能引入新分组），
-        整块重建比增量维护可靠得多。
+        分组没变时（绝大多数增删改）直接跳过；分组改名/新增/删除时才重建
+        导航项，并复用仍然存在的分组页面，保留它们的筛选和卡片池。
         """
+        new_groups = list(self.store.groups)
+        current_names = [self._group_names.get(route, "") for route in self.group_pages]
+        if getattr(self, "_groups_ready", False) and current_names == new_groups:
+            return
+
         current = self.stackedWidget.currentWidget()
-        keep = ""
-        if isinstance(current, LibraryPage) and current.kind == "group":
-            keep = current.objectName()
+        keep_page = (
+            current
+            if isinstance(current, LibraryPage) and current.kind == "group"
+            else None
+        )
+
+        old_by_name = {
+            self._group_names[route]: page
+            for route, page in self.group_pages.items()
+            if route in self._group_names
+        }
+        keep_names = set(new_groups)
 
         for route, page in list(self.group_pages.items()):
+            name = self._group_names.get(route, "")
             self.group_pages.pop(route)
-            self.removeInterface(page, isDelete=True)
+            self.removeInterface(page, isDelete=name not in keep_names)
         self.navigationInterface.removeWidget(NEW_GROUP_KEY)
         self._group_names.clear()
 
-        for name in self.store.groups:
+        for name in new_groups:
             route = group_route(name)
-            page = LibraryPage(self, kind="group", group=name, parent=self)
+            page = old_by_name.get(name)
+            if page is None:
+                page = LibraryPage(self, kind="group", group=name, parent=self)
+            else:
+                page.group = name
+                page.title_label.setText(name)
             page.setObjectName(route)
             self.group_pages[route] = page
             self._group_names[route] = name
@@ -189,10 +225,22 @@ class MainWindow(FluentWindow):
             text="新建分组",
             onClick=self._create_group,
         )
+        self._groups_ready = True
 
-        if keep and keep in self.group_pages:
-            self.switchTo(self.group_pages[keep])
-            self.navigationInterface.setCurrentItem(keep)
+        switched = False
+        if keep_page is not None:
+            for route, page in self.group_pages.items():
+                if page is keep_page:
+                    self.switchTo(page)
+                    self.navigationInterface.setCurrentItem(route)
+                    switched = True
+                    break
+        if not switched and select_group:
+            route = group_route(select_group)
+            page = self.group_pages.get(route)
+            if page is not None:
+                self.switchTo(page)
+                self.navigationInterface.setCurrentItem(route)
 
     def _attach_group_menu(self, route: str) -> None:
         widget = self.navigationInterface.widget(route)
@@ -251,7 +299,7 @@ class MainWindow(FluentWindow):
         if not self.store.rename_group(old, new):
             self._notify("改名失败：名称为空或已存在", warning=True)
             return
-        self.refresh_groups()
+        self.refresh_groups(select_group=new)
         self.refresh_all()
         self._notify(f"「{old}」已重命名为「{new}」")
 
@@ -303,14 +351,28 @@ class MainWindow(FluentWindow):
 
     def apply_background(self) -> None:
         self.bg_layer.is_dark = self.is_dark
-        self.bg_manager.apply(self.size())
+        # 按物理像素传目标尺寸：125% / 150% DPI 缩放下图片才不会被放大糊掉
+        dpr = self.devicePixelRatioF()
+        target = QSize(
+            int(round(self.width() * dpr)),
+            int(round(self.height() * dpr)),
+        )
+        self.bg_manager.apply(target)
         self.bg_layer.update()
+        error = self.bg_manager.error
+        if error and error != self._last_bg_error and self.isVisible():
+            self._notify(error, warning=True)
+        self._last_bg_error = error
+
+    def set_background_loop(self, loop: bool) -> None:
+        """只改视频循环开关，别重新加载整个背景。"""
+        self.bg_manager.set_loop(loop)
 
     def _sync_background(self) -> None:
-        """切页时把背景层压回最底，顺便让当前页刷新一次。"""
+        """切页时把背景层压回最底；当前页有脏数据就刷新一次。"""
         self.bg_layer.lower()
         page = self.stackedWidget.currentWidget()
-        if isinstance(page, LibraryPage):
+        if isinstance(page, LibraryPage) and page.is_dirty:
             page.refresh()
 
     def resizeEvent(self, event):
@@ -333,8 +395,12 @@ class MainWindow(FluentWindow):
         setThemeColor(color)
 
     def apply_card_theme(self) -> None:
-        for page in self.library_pages:
-            page.apply_theme()
+        current = self.stackedWidget.currentWidget()
+        for page in self._all_library_pages():
+            if page is current or page.isVisible():
+                page.apply_theme()
+            else:
+                page.mark_theme_dirty()
         self.settings_page.apply_theme()
 
     def _on_theme_changed(self) -> None:
@@ -366,16 +432,21 @@ class MainWindow(FluentWindow):
     # ---------- 数据刷新 ----------
 
     def refresh_all(self) -> None:
+        """数据整体变化后：当前页立刻重建，其他页打脏标记，切过去时再刷新。"""
+        current = self.stackedWidget.currentWidget()
         for page in self._all_library_pages():
-            page.refresh()
+            if page is current:
+                page.refresh()
+            else:
+                page.invalidate()
         self.settings_page.refresh_stats()
 
     def refresh_counts(self) -> None:
-        """条目的收藏 / 增删变化后，让其他页面跟上。"""
+        """条目的收藏状态变化后，让其他页面在下次显示时跟上。"""
         current = self.stackedWidget.currentWidget()
         for page in self._all_library_pages():
             if page is not current:
-                page.refresh()
+                page.invalidate()
         self.settings_page.refresh_stats()
 
     # ---------- 生命周期 ----------
@@ -398,9 +469,5 @@ def create_window(store: Store, config: Config) -> MainWindow:
     mode = config.get("theme", "dark")
     setTheme(THEME_MAP.get(mode, Theme.DARK))
     setThemeColor(QColor(config.get("themeColor", "#3D7EFF")))
-
-    for widget in QApplication.topLevelWidgets():
-        widget.style().unpolish(widget)
-        widget.style().polish(widget)
 
     return MainWindow(store, config)

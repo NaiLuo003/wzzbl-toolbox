@@ -2,7 +2,8 @@
 """对外动作：抓网页元数据、启动本地工具、导入浏览器书签。"""
 from __future__ import annotations
 
-import html
+import codecs
+import functools
 import os
 import re
 import shutil
@@ -29,6 +30,9 @@ MAX_BOOKMARK_BYTES = 32 * 1024 * 1024
 # 只允许这两种协议。放开的话 file:// 会读本机文件、并把内容写进条目描述，
 # 从别处导入一份 data.json 就足以让人读到本机任意可读文件。
 ALLOWED_SCHEMES = ("http", "https")
+# 非终端启动时别弹黑框（Windows 上 cmd / 控制台程序会闪一下）
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_CMD_SPECIAL = set("&|<>^()")
 
 
 def _scheme_of(url: str) -> str:
@@ -96,6 +100,12 @@ class _MetaParser(HTMLParser):
             key = (data.get("property") or data.get("name") or "").lower()
             if key and data.get("content"):
                 self.meta.setdefault(key, data["content"])
+        elif tag == "link":
+            data = {k.lower(): (v or "") for k, v in attrs}
+            rel = data.get("rel", "").lower().split()
+            href = data.get("href", "")
+            if href and "icon" in rel:
+                self.meta.setdefault("icon", href)
         elif tag == "body":
             self._done = True  # head 结束，不必再解析
 
@@ -143,7 +153,7 @@ def fetch_metadata(url: str) -> dict:
         charset = response.headers.get_content_charset()
         raw = response.read(MAX_HTML_BYTES)
 
-    text = raw.decode(charset or "utf-8", errors="ignore")
+    text = _decode_html(raw, charset)
 
     parser = _MetaParser()
     try:
@@ -154,7 +164,9 @@ def fetch_metadata(url: str) -> dict:
     parts = urllib.parse.urlsplit(final_url)
     origin = f"{parts.scheme}://{parts.netloc}"
     favicon = parser.meta.get("icon") or ""
-    if not favicon:
+    if favicon:
+        favicon = urllib.parse.urljoin(final_url, favicon)
+    else:
         favicon = urllib.parse.urljoin(final_url, "/favicon.ico")
 
     title = (
@@ -171,16 +183,40 @@ def fetch_metadata(url: str) -> dict:
     )
 
     return {
-        "title": html.unescape(title).strip()[:200],
-        "desc": html.unescape(desc).strip()[:400],
+        "title": title.strip()[:200],
+        "desc": desc.strip()[:400],
         "icon": favicon,
         "origin": origin,
         "url": final_url,
     }
 
 
+def _decode_html(raw: bytes, header_charset: str | None) -> str:
+    """解码 HTML。响应头没给 charset 时，从 <meta charset> 里猜一个。
+
+    国内站点大量用 GBK / GB2312，只按 UTF-8 解会全是乱码。
+    """
+    charset = header_charset
+    if not charset:
+        match = re.search(
+            rb"charset\s*=\s*[\"']?\s*([a-zA-Z0-9._-]+)", raw[:4096], re.I
+        )
+        if match:
+            charset = match.group(1).decode("ascii", errors="ignore")
+    if charset:
+        normalized = charset.lower().replace("_", "-")
+        if normalized in ("gb2312", "gbk"):
+            charset = "gb18030"
+        try:
+            codecs.lookup(charset)
+        except LookupError:
+            charset = None
+    return raw.decode(charset or "utf-8", errors="ignore")
+
+
 # ---------------------------------------------------------------- 启动 / 打开
 
+@functools.lru_cache(maxsize=1)
 def _python_exe() -> str:
     """跑 .py 脚本用的解释器。
 
@@ -252,23 +288,27 @@ def _script_runner(path: Path) -> list[str] | None:
     return None
 
 
-def _resolve_cwd(item: Item) -> str | None:
+def _resolve_cwd(item: Item, target: str = "") -> str | None:
     """工作目录：优先用条目里填的，否则用「路径」所在目录。
 
     脚本里的相对路径按它算，跑 crd.sh 这类脚本时不设对就会找不到文件。
+    路径和工作目录里的占位符要先解析，否则拿带 {target} 的字符串算目录会算错。
     """
-    cwd = item.cwd.strip()
+    cwd = resolve_placeholders(item.cwd.strip(), target).strip()
     if cwd:
         return cwd
-    if item.path.strip():
-        p = Path(item.path)
+    raw_path = resolve_placeholders(item.path.strip(), target).strip()
+    if raw_path:
+        p = Path(raw_path)
         return str(p if p.is_dir() else p.parent)
     return None
 
 
 def _quote_token(token: str) -> str:
-    """带空格的路径塞进 cmd 命令行时要加引号。"""
-    return f'"{token}"' if " " in token else token
+    """带空格或 cmd 元字符的路径塞进命令行时要加引号。"""
+    if any(ch.isspace() or ch in _CMD_SPECIAL for ch in token):
+        return f'"{token}"'
+    return token
 
 
 def _spawn_terminal(command: str, cwd: str | None) -> tuple[bool, str]:
@@ -328,7 +368,12 @@ def _open_with_system(path: Path) -> str:
 
 
 def resolve_placeholders(text: str, target: str) -> str:
-    return text.replace("{target}", target or "").replace("{python}", _python_exe())
+    # 没用到 {python} 就别去 PATH 里找解释器
+    if "{python}" in text:
+        text = text.replace("{python}", _python_exe())
+    if "{target}" in text:
+        text = text.replace("{target}", target or "")
+    return text
 
 
 def default_command(path: str) -> str:
@@ -354,7 +399,7 @@ def launch_item(item: Item, target: str = "") -> tuple[bool, str]:
     item.terminal 决定要不要开 cmd 窗口——需要看输出或者要交互的必须开，
     否则用户什么都看不到。
     """
-    cwd = _resolve_cwd(item)
+    cwd = _resolve_cwd(item, target)
     extra = resolve_placeholders(item.args.strip(), target)
 
     if item.cmd.strip():
@@ -362,7 +407,13 @@ def launch_item(item: Item, target: str = "") -> tuple[bool, str]:
         if item.terminal:
             return _spawn_terminal(command, cwd)
         try:
-            subprocess.Popen(command, shell=True, cwd=cwd, env=_child_env())
+            subprocess.Popen(
+                command,
+                shell=True,
+                cwd=cwd,
+                env=_child_env(),
+                creationflags=_NO_WINDOW,
+            )
             return True, f"已执行：{command}"
         except OSError as exc:
             return False, _describe_error(exc, "执行失败")
@@ -406,7 +457,13 @@ def launch_item(item: Item, target: str = "") -> tuple[bool, str]:
             return _spawn_terminal(command, cwd)
         try:
             # 整串交给 Windows 解析，不经过 cmd，省得闪一下黑框
-            subprocess.Popen(command, shell=False, cwd=cwd, env=_child_env())
+            subprocess.Popen(
+                command,
+                shell=False,
+                cwd=cwd,
+                env=_child_env(),
+                creationflags=_NO_WINDOW,
+            )
             return True, f"已启动：{path.name}"
         except OSError as exc:
             return False, _describe_error(exc, "启动失败")
@@ -423,7 +480,8 @@ def open_url(url: str, target: str = "") -> tuple[bool, str]:
         return False, "网址为空"
     if not _is_web_url(url):
         return False, "只支持 http / https 链接"
-    webbrowser.open(_encode_url(url))
+    if not webbrowser.open(_encode_url(url)):
+        return False, "没能打开浏览器，检查一下系统默认浏览器设置"
     return True, f"已在浏览器打开：{url}"
 
 

@@ -9,9 +9,10 @@ config.json
 data.json
 *.json.tmp
 
-# 背景素材是个人文件，只保留说明
+# 背景素材是个人文件：只保留说明与版本管理的默认背景
 backgrounds/*
 !backgrounds/README.txt
+!backgrounds/default.jpg
 
 # 给本机 Claude Code 的说明，不进版本库
 CLAUDE.md

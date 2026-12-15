@@ -6,7 +6,9 @@ import sys
 from pathlib import Path
 
 APP_NAME = "为指针变量工具箱"
-APP_VERSION = "1.1"
+APP_CODENAME = "贾宝玉版"
+APP_VERSION = "1.2"
+APP_TITLE = f"{APP_NAME} · {APP_CODENAME}"
 
 # Nuitka 编译后会给模块注入 __compiled__；PyInstaller 那类会设 sys.frozen
 IS_FROZEN = "__compiled__" in globals() or bool(getattr(sys, "frozen", False))

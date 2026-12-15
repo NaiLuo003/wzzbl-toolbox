@@ -50,10 +50,30 @@ class Item:
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
     def __post_init__(self):
+        # 手改过 / 从旧版本导入的数据里字段类型可能不干净，统一拉回可渲染的类型
+        for name in (
+            "name", "type", "category", "desc", "url", "path",
+            "cmd", "args", "cwd", "icon", "added",
+        ):
+            value = getattr(self, name)
+            if not isinstance(value, str):
+                setattr(self, name, "" if value is None else str(value))
+        if not self.type:
+            self.type = "tool"
+        self.terminal = bool(self.terminal)
+        self.favorite = bool(self.favorite)
+        if not isinstance(self.id, str) or not self.id:
+            self.id = uuid.uuid4().hex[:12]
         if not self.added:
             self.added = date.today().isoformat()
-        if isinstance(self.tags, str):
-            self.tags = [t for t in (s.strip() for s in self.tags.split(",")) if t]
+        tags = self.tags
+        if isinstance(tags, str):
+            tags = tags.replace("，", ",").split(",")
+        elif isinstance(tags, (list, tuple, set)):
+            tags = list(tags)
+        else:
+            tags = []
+        self.tags = [str(t).strip() for t in tags if t is not None and str(t).strip()]
 
     @property
     def type_label(self) -> str:
@@ -109,11 +129,22 @@ class Store:
 
         if isinstance(raw, dict):
             records = raw.get("items", [])
-            self.groups = [g for g in raw.get("groups", []) if isinstance(g, str)]
+            groups = raw.get("groups", [])
+            if isinstance(groups, list):
+                seen: set[str] = set()
+                self.groups = []
+                for group in groups:
+                    if isinstance(group, str) and group not in seen:
+                        seen.add(group)
+                        self.groups.append(group)
+            else:
+                self.groups = []
         else:
             records = raw
             self.groups = []
 
+        if not isinstance(records, list):
+            records = []
         self.items = [Item.from_dict(d) for d in records if isinstance(d, dict)]
         self._sync_groups()
 
@@ -257,40 +288,66 @@ class Store:
         keyword = keyword.strip().lower()
         if keyword:
             words = keyword.split()
-            result = [i for i in result if all(w in i.haystack() for w in words)]
+            # haystack 每条只拼一次；别写进 all(... for w in words) 里，
+            # 那样每个关键词都会把整条记录重新拼一遍
+            matched = []
+            for item in result:
+                text = item.haystack()
+                if all(w in text for w in words):
+                    matched.append(item)
+            result = matched
 
         if sort == "name":
             result = sorted(result, key=lambda i: i.name.lower())
         elif sort == "type":
             result = sorted(result, key=lambda i: (i.type, i.name.lower()))
-        else:  # added：先按日期倒序，稳定排序把收藏顶到前面
-            result = sorted(result, key=lambda i: i.added, reverse=True)
-            result = sorted(result, key=lambda i: not i.favorite)
+        else:
+            # added：日期倒序；同一天添加的按入栈顺序倒序（后加的排前面），
+            # 再把收藏稳定地顶到最前
+            indexed = sorted(
+                enumerate(result),
+                key=lambda pair: (pair[1].added, pair[0]),
+                reverse=True,
+            )
+            result = [item for _, item in indexed]
+            result.sort(key=lambda i: not i.favorite)
 
         return result
 
     def tags(self, types: Optional[Iterable[str]] = None) -> list[tuple[str, int]]:
         counter: Counter[str] = Counter()
+        allowed = set(types) if types else None
         for item in self.items:
-            if types and item.type not in set(types):
+            if allowed is not None and item.type not in allowed:
                 continue
             counter.update(item.tags)
         return counter.most_common()
 
     def categories(self, types: Optional[Iterable[str]] = None) -> list[tuple[str, int]]:
         counter: Counter[str] = Counter()
+        allowed = set(types) if types else None
         for item in self.items:
-            if types and item.type not in set(types):
+            if allowed is not None and item.type not in allowed:
                 continue
             if item.category:
                 counter[item.category] += 1
         return counter.most_common()
 
     def stats(self) -> dict:
+        tools = links = favorite = 0
+        all_tags: set[str] = set()
+        for item in self.items:
+            if item.type in TOOL_TYPES:
+                tools += 1
+            elif item.type in LINK_TYPES:
+                links += 1
+            if item.favorite:
+                favorite += 1
+            all_tags.update(item.tags)
         return {
             "total": len(self.items),
-            "tools": sum(1 for i in self.items if i.type in TOOL_TYPES),
-            "links": sum(1 for i in self.items if i.type in LINK_TYPES),
-            "favorite": sum(1 for i in self.items if i.favorite),
-            "tags": len({t for i in self.items for t in i.tags}),
+            "tools": tools,
+            "links": links,
+            "favorite": favorite,
+            "tags": len(all_tags),
         }

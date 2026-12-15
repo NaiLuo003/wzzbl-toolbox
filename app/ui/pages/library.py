@@ -46,6 +46,9 @@ class LibraryPage(QWidget):
     """卡片墙。所有筛选都在内存里做，数据量几千条无压力。
 
     kind="group" 时只看 group 指定的那个分组，此时分类下拉没有意义，会隐藏。
+
+    性能：页面首次显示 / 数据变更后才重建卡片；卡片按 id 复用，切页和搜索
+    只调整布局，不会把几百张卡片反复销毁重建。
     """
 
     countChanged = Signal()
@@ -63,14 +66,17 @@ class LibraryPage(QWidget):
         self._tag = ""
         self._sort = "added"
         self._cards: list[ItemCard] = []
+        self._card_pool: dict[str, ItemCard] = {}
+        self._dirty = True
+        self._theme_dirty = False
+        self._filter_sig = None
 
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(220)
-        self._debounce.timeout.connect(self.refresh)
+        self._debounce.timeout.connect(self._refresh_if_visible)
 
         self._build()
-        self.refresh()
         self.apply_theme()
 
     # ---------- 构建 ----------
@@ -179,6 +185,29 @@ class LibraryPage(QWidget):
 
         self.setStyleSheet("LibraryPage{background: transparent;}")
 
+    # ---------- 显示 / 脏标记 ----------
+
+    def invalidate(self) -> None:
+        """数据变了但页面还没显示，等切过来再重建。"""
+        self._dirty = True
+
+    @property
+    def is_dirty(self) -> bool:
+        return self._dirty
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._theme_dirty:
+            self.apply_theme()
+        if self._dirty:
+            self.refresh()
+
+    def _refresh_if_visible(self) -> None:
+        if self.isVisible():
+            self.refresh()
+        else:
+            self._dirty = True
+
     # ---------- 筛选回调 ----------
 
     def _on_search(self, text: str) -> None:
@@ -209,6 +238,18 @@ class LibraryPage(QWidget):
 
     def refresh(self) -> None:
         types = self._types()
+        categories = self.store.categories(types)
+        tags = self.store.tags(types)
+
+        # 当前选中的分类/标签被删掉了，下拉会回到「全部」，
+        # 查询条件也得同步清掉，否则界面显示全部、结果却是空的
+        category_names = {name for name, _ in categories}
+        tag_names = {name for name, _ in tags}
+        if self._category and self._category not in category_names:
+            self._category = ""
+        if self._tag and self._tag not in tag_names:
+            self._tag = ""
+
         items = self.store.query(
             keyword=self._keyword,
             types=types,
@@ -218,18 +259,25 @@ class LibraryPage(QWidget):
             sort=self._sort,
         )
 
-        self._rebuild_filters(types)
+        self._rebuild_filters(categories, tags)
         self._render(items)
         self.count_label.setText(f"共 {len(items)} 项")
+        self._dirty = False
 
-    def _rebuild_filters(self, types) -> None:
+    def _rebuild_filters(self, categories, tags) -> None:
         """分类 / 标签下拉随数据变化更新，同时保持当前选择。
 
-        显示文本带计数，真正的筛选值放在 userData 里。
+        显示文本带计数，真正的筛选值放在 userData 里。选项没变就不重建，
+        搜索时不会每敲一个字都把两个下拉清空重填一遍。
         """
+        signature = (tuple(categories), tuple(tags))
+        if signature == self._filter_sig:
+            return
+        self._filter_sig = signature
+
         for combo, current, source in (
-            (self.category_combo, self._category, self.store.categories(types)),
-            (self.tag_combo, self._tag, self.store.tags(types)),
+            (self.category_combo, self._category, categories),
+            (self.tag_combo, self._tag, tags),
         ):
             combo.blockSignals(True)
             combo.clear()
@@ -243,12 +291,7 @@ class LibraryPage(QWidget):
             combo.blockSignals(False)
 
     def _clear_cards(self) -> None:
-        """清空卡片区。
-
-        FlowLayout.takeAt() 返回的是 QWidget，而不是 QLayout 约定里的
-        QLayoutItem —— 照约定写 .widget() 会抛 AttributeError，结果是旧卡片
-        清不掉、新卡片又画上去，两张叠在一起看着像文字重影。这里两种都兼容。
-        """
+        """彻底清空卡片区与卡片池。"""
         while self.flow.count():
             taken = self.flow.takeAt(0)
             if taken is None:
@@ -258,24 +301,62 @@ class LibraryPage(QWidget):
                 widget.setParent(None)
                 widget.deleteLater()
         self._cards.clear()
+        self._card_pool.clear()
+
+    def _connect_card(self, card: ItemCard) -> None:
+        card.activated.connect(self._on_activate)
+        card.favorite_toggled.connect(self._on_favorite)
+        card.edit_requested.connect(self.edit_item)
+        card.delete_requested.connect(self.delete_item)
+        card.reveal_requested.connect(self._on_reveal)
+        card.copy_requested.connect(self._on_copy)
+        card.menu_requested.connect(self._show_menu)
 
     def _render(self, items: list[Item]) -> None:
-        self._clear_cards()
-
+        """按结果调整卡片布局：已有的复用，新增的才创建，多余的隐藏留着下次用。"""
         dark = self.window.is_dark
         opacity = float(self.config.get("cardOpacity", 0.62))
 
-        for item in items:
-            card = ItemCard(item, dark=dark, card_opacity=opacity, parent=self.container)
-            card.activated.connect(self._on_activate)
-            card.favorite_toggled.connect(self._on_favorite)
-            card.edit_requested.connect(self.edit_item)
-            card.delete_requested.connect(self.delete_item)
-            card.reveal_requested.connect(self._on_reveal)
-            card.copy_requested.connect(self._on_copy)
-            card.menu_requested.connect(self._show_menu)
-            self.flow.addWidget(card)
-            self._cards.append(card)
+        self.container.setUpdatesEnabled(False)
+        try:
+            # 条目被删除后，池里的旧卡片也释放掉
+            live_ids = {i.id for i in self.store.items}
+            for item_id in [k for k in self._card_pool if k not in live_ids]:
+                card = self._card_pool.pop(item_id)
+                card.hide()
+                card.deleteLater()
+
+            new_cards: list[ItemCard] = []
+            for item in items:
+                card = self._card_pool.get(item.id)
+                if card is None:
+                    card = ItemCard(
+                        item, dark=dark, card_opacity=opacity, parent=self.container
+                    )
+                    self._connect_card(card)
+                    self._card_pool[item.id] = card
+                else:
+                    card.update_item(item)
+                new_cards.append(card)
+
+            new_ids = {id(card) for card in new_cards}
+
+            # 先把卡片从布局里摘下来（不销毁），不在新结果里的隐藏进池子
+            while self.flow.count():
+                taken = self.flow.takeAt(0)
+                if taken is None:
+                    continue
+                widget = taken if isinstance(taken, QWidget) else taken.widget()
+                if widget is not None and id(widget) not in new_ids:
+                    widget.hide()
+
+            self._cards = new_cards
+            for card in new_cards:
+                self.flow.addWidget(card)
+                if not card.isVisible():
+                    card.show()
+        finally:
+            self.container.setUpdatesEnabled(True)
 
         has_items = bool(items)
         self.scroll.setVisible(has_items)
@@ -294,7 +375,8 @@ class LibraryPage(QWidget):
 
     def _on_activate(self, item: Item) -> None:
         target = ""
-        if "{target}" in (item.cmd or "") or "{target}" in (item.url or "") or "{target}" in (item.path or ""):
+        fields = (item.cmd, item.url, item.path, item.args, item.cwd)
+        if any("{target}" in (text or "") for text in fields):
             dialog = TargetDialog(item, self.window)
             if not dialog.exec():
                 return
@@ -308,9 +390,9 @@ class LibraryPage(QWidget):
         if self.kind == "favorite":
             self.refresh()
         else:
-            for card in self._cards:
-                if card.item.id == item.id:
-                    card.refresh()
+            card = self._card_pool.get(item.id)
+            if card is not None:
+                card.refresh_favorite()
         self.window.refresh_counts()
         self.countChanged.emit()
 
@@ -356,8 +438,7 @@ class LibraryPage(QWidget):
             return
         self.store.add(dialog.result)
         self.window.refresh_groups()  # 可能引入了新分组，导航栏要跟上
-        self.refresh()
-        self.window.refresh_counts()
+        self.window.refresh_all()
         self._notify(f"已添加：{dialog.result.name}", True)
 
     def edit_item(self, item: Item) -> None:
@@ -371,7 +452,7 @@ class LibraryPage(QWidget):
             return
         self.store.update(dialog.result)
         self.window.refresh_groups()
-        self.refresh()
+        self.window.refresh_all()
         self._notify(f"已保存：{dialog.result.name}", True)
 
     def delete_item(self, item: Item) -> None:
@@ -384,8 +465,7 @@ class LibraryPage(QWidget):
             return
         self.store.delete(item.id)
         self.window.refresh_groups()
-        self.refresh()
-        self.window.refresh_counts()
+        self.window.refresh_all()
         self._notify(f"已删除：{item.name}", True)
 
     # ---------- 主题 ----------
@@ -393,7 +473,7 @@ class LibraryPage(QWidget):
     def apply_theme(self) -> None:
         dark = self.window.is_dark
         opacity = float(self.config.get("cardOpacity", 0.62))
-        for card in self._cards:
+        for card in self._card_pool.values():
             card.set_dark(dark, opacity)
 
         self.hint_label.setTextColor(*MUTED_TEXT)
@@ -402,6 +482,11 @@ class LibraryPage(QWidget):
             f"color: {'rgba(154,168,189,200)' if dark else 'rgba(84,97,122,200)'};"
             "background: transparent;"
         )
+        self._theme_dirty = False
+
+    def mark_theme_dirty(self) -> None:
+        """隐藏页面先记下主题变化，切过来时再刷卡片，切换主题才不卡。"""
+        self._theme_dirty = True
 
     # ---------- 右键菜单工厂（供卡片使用）---------
 
@@ -409,32 +494,32 @@ class LibraryPage(QWidget):
         menu = RoundMenu(parent=self.window)
 
         action = QAction("▶  启动" if item.is_local else "↗  打开", menu)
-        action.triggered.connect(lambda: self._on_activate(item))
+        action.triggered.connect(lambda *_: self._on_activate(item))
         menu.addAction(action)
 
         if item.is_local:
             action = QAction("在资源管理器中定位", menu)
-            action.triggered.connect(lambda: self._on_reveal(item))
+            action.triggered.connect(lambda *_: self._on_reveal(item))
             menu.addAction(action)
 
         menu.addSeparator()
 
         action = QAction("编辑", menu)
-        action.triggered.connect(lambda: self.edit_item(item))
+        action.triggered.connect(lambda *_: self.edit_item(item))
         menu.addAction(action)
 
         action = QAction("复制命令 / 网址 / 路径", menu)
-        action.triggered.connect(lambda: self._on_copy(item))
+        action.triggered.connect(lambda *_: self._on_copy(item))
         menu.addAction(action)
 
         action = QAction("取消收藏" if item.favorite else "加入收藏", menu)
-        action.triggered.connect(lambda: self._on_favorite(item))
+        action.triggered.connect(lambda *_: self._on_favorite(item))
         menu.addAction(action)
 
         menu.addSeparator()
 
         action = QAction("删除", menu)
-        action.triggered.connect(lambda: self.delete_item(item))
+        action.triggered.connect(lambda *_: self.delete_item(item))
         menu.addAction(action)
 
         return menu

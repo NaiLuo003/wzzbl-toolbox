@@ -21,6 +21,7 @@ from PySide6.QtGui import (
     QLinearGradient,
     QPainter,
     QPainterPath,
+    QPalette,
     QPen,
 )
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
@@ -35,6 +36,46 @@ RADIUS = 12
 # 次要文字色（浅色主题, 深色主题）。浅色下要够深，否则压在亮背景上看不清。
 MUTED_TEXT = ("#54617a", "#9aa8bd")
 SUBTLE_TEXT = ("#6b7789", "#8d99ac")
+
+# 字体和行高在卡片之间完全一样，缓存起来避免每张卡片重复构造 QFont / QFontMetrics。
+_FONT_CACHE: dict[tuple[str, float, object], QFont] = {}
+_HEIGHT_CACHE: dict[tuple[str, float, object], int] = {}
+
+
+def _cached_font(family: str, size_pt: float, weight) -> QFont:
+    key = (family, float(size_pt), weight)
+    font = _FONT_CACHE.get(key)
+    if font is None:
+        font = QFont(family, 0)
+        font.setPointSizeF(size_pt)
+        font.setWeight(weight)
+        _FONT_CACHE[key] = font
+    return font
+
+
+def _font_height(font: QFont) -> int:
+    key = (font.family(), round(font.pointSizeF(), 2), font.weight())
+    height = _HEIGHT_CACHE.get(key)
+    if height is None:
+        height = QFontMetrics(font).height()
+        _HEIGHT_CACHE[key] = height
+    return height
+
+
+def _set_text_color(widget: QWidget, color: QColor) -> None:
+    """用 palette 改文字色，不走 setStyleSheet。
+
+    每张卡片有六七个 QLabel，逐个 setStyleSheet 会让 Qt 解析样式表、重建
+    QStyleSheetStyle，500 张卡片要好几秒；palette 只是改个颜色值。
+    """
+    palette = widget.palette()
+    palette.setColor(QPalette.WindowText, color)
+    palette.setColor(QPalette.Text, color)
+    widget.setPalette(palette)
+
+
+def _rgba(r: int, g: int, b: int, a: int = 255) -> QColor:
+    return QColor(r, g, b, a)
 
 
 def icon_gradient(name: str) -> tuple[QColor, QColor]:
@@ -93,14 +134,21 @@ class TagChip(QLabel):
 
     def __init__(self, text: str, dark: bool, parent=None):
         super().__init__(f"#{text}", parent)
-        self.setFont(QFont(self.font().family(), 8))
+        self.setFont(_cached_font(self.font().family(), 8, QFont.Normal))
         self.setAlignment(Qt.AlignCenter)
         self.setFixedHeight(19)
-        self.setContentsMargins(0, 0, 0, 0)
+        self.setContentsMargins(2, 0, 2, 0)
         self._dark = dark
-        self.setStyleSheet(
-            f"color: {'rgba(235,240,250,190)' if dark else 'rgba(40,52,72,180)'};"
-            "background: transparent; padding: 0 2px;"
+        _set_text_color(
+            self,
+            _rgba(235, 240, 250, 190) if dark else _rgba(40, 52, 72, 180),
+        )
+
+    def set_dark(self, dark: bool) -> None:
+        self._dark = dark
+        _set_text_color(
+            self,
+            _rgba(235, 240, 250, 190) if dark else _rgba(40, 52, 72, 180),
         )
 
 
@@ -135,6 +183,7 @@ class IconBadge(QWidget):
         self.setFixedSize(42, 42)
         self._text = (text or "?").strip()[:1].upper()
         self._c1, self._c2 = icon_gradient(text)
+        self._font = _cached_font(self.font().family(), 15, QFont.DemiBold)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -149,9 +198,7 @@ class IconBadge(QWidget):
         painter.fillPath(path, gradient)
 
         painter.setPen(QColor(255, 255, 255, 240))
-        font = QFont(self.font().family(), 15)
-        font.setWeight(QFont.DemiBold)
-        painter.setFont(font)
+        painter.setFont(self._font)
         painter.drawText(rect, Qt.AlignCenter, self._text)
         painter.end()
 
@@ -173,6 +220,12 @@ class ItemCard(QFrame):
         self._dark = dark
         self._card_opacity = card_opacity
         self._hover = 0.0
+        self._pressed = False
+        self._chips: list[TagChip] = []
+        self._anim: QPropertyAnimation | None = None
+        self._tag_h = 19
+        self._fav_shown = item.favorite
+        self._sig = self._content_signature()
 
         self.setCursor(Qt.PointingHandCursor)
         self.setAttribute(Qt.WA_Hover, True)
@@ -180,10 +233,6 @@ class ItemCard(QFrame):
 
         self._build()
         self._apply_theme(dark, card_opacity)
-
-        self._anim = QPropertyAnimation(self, b"hoverProgress", self)
-        self._anim.setDuration(150)
-        self._anim.setEasingCurve(QEasingCurve.OutCubic)
 
     # ---------- 构建 ----------
 
@@ -259,13 +308,10 @@ class ItemCard(QFrame):
 
         self._apply_metrics()
         self._sync_content()
+        self._sig = self._content_signature()
 
     def _font(self, size_pt: float, weight=QFont.Normal) -> QFont:
-        base = self.font()
-        font = QFont(base.family(), 0)
-        font.setPointSizeF(size_pt)
-        font.setWeight(weight)
-        return font
+        return _cached_font(self.font().family(), size_pt, weight)
 
     def _apply_metrics(self) -> None:
         """按字体实际行高排布，别用写死的像素。
@@ -273,18 +319,18 @@ class ItemCard(QFrame):
         高 DPI 缩放或系统放大文本时，字体会变高，写死的高度会把文字挤出自己的
         格子、压在相邻元素上。这里一律取「原设计值」和「字体实际需要」的较大者。
         """
-        metrics = QFontMetrics(self.title.font())
-        title_h = metrics.height()
-        sub_h = QFontMetrics(self.subtitle.font()).height()
-        desc_h = QFontMetrics(self.desc.font()).height()
-        hint_h = QFontMetrics(self.action_hint.font()).height()
+        title_h = _font_height(self.title.font())
+        sub_h = _font_height(self.subtitle.font())
+        desc_h = _font_height(self.desc.font())
+        hint_h = _font_height(self.action_hint.font())
 
         self.title.setFixedHeight(max(21, title_h + 5))
         self.subtitle.setFixedHeight(max(16, sub_h + 3))
         self.desc.setFixedHeight(max(20, desc_h + 4))
         self.fav.setFixedSize(max(20, hint_h + 6), max(20, hint_h + 6))
 
-        tag_h = max(19, QFontMetrics(self.font()).height() + 6)
+        tag_h = max(19, _font_height(self.font()) + 6)
+        self._tag_h = tag_h
         self.footer.setFixedHeight(max(24, hint_h + 8))
         self.badge.setFixedSize(42, 42)
 
@@ -296,6 +342,20 @@ class ItemCard(QFrame):
         self.setFixedSize(CARD_WIDTH, max(CARD_HEIGHT, total))
 
     # ---------- 内容与主题 ----------
+
+    def _content_signature(self) -> tuple:
+        item = self.item
+        return (
+            item.name,
+            item.type,
+            item.category,
+            tuple(item.tags),
+            item.desc,
+            item.url,
+            item.path,
+            item.cmd,
+            item.terminal,
+        )
 
     def _sync_content(self) -> None:
         item = self.item
@@ -318,11 +378,16 @@ class ItemCard(QFrame):
 
         while self.tag_row.count() > 1:
             child = self.tag_row.takeAt(0)
-            if child.widget():
-                child.widget().deleteLater()
+            widget = child.widget() if child is not None else None
+            if widget is not None:
+                widget.deleteLater()
+        self._chips.clear()
 
         for tag in item.tags[:3]:
-            self.tag_row.insertWidget(self.tag_row.count() - 1, TagChip(tag, self._dark, self))
+            chip = TagChip(tag, self._dark, self)
+            chip.setFixedHeight(self._tag_h)
+            self.tag_row.insertWidget(self.tag_row.count() - 1, chip)
+            self._chips.append(chip)
 
         if item.terminal:
             # 提前告诉用户这一条会弹出控制台窗口
@@ -331,6 +396,8 @@ class ItemCard(QFrame):
             self.action_hint.setText("▶  启动")
         else:
             self.action_hint.setText("↗  打开")
+
+        self._sig = self._content_signature()
 
     def _hint_color(self, emphasized: bool) -> str:
         """底部操作文字的颜色。
@@ -346,32 +413,44 @@ class ItemCard(QFrame):
         self._dark = dark
         self._card_opacity = card_opacity
 
-        title_color = "#f2f5fa" if dark else "#1b2434"
-        sub_color = "rgba(226,233,245,150)" if dark else "rgba(52,66,88,150)"
-        desc_color = "rgba(219,228,242,185)" if dark else "rgba(44,58,80,190)"
-        hint_color = self._hint_color(self._hover > 0.5)
+        title_color = QColor("#f2f5fa" if dark else "#1b2434")
+        sub_color = _rgba(226, 233, 245, 150) if dark else _rgba(52, 66, 88, 150)
+        desc_color = _rgba(219, 228, 242, 185) if dark else _rgba(44, 58, 80, 190)
+        hint_color = QColor(self._hint_color(self._hover > 0.5))
 
-        self.title.setStyleSheet(f"color: {title_color}; background: transparent;")
-        self.subtitle.setStyleSheet(f"color: {sub_color}; background: transparent;")
-        self.desc.setStyleSheet(f"color: {desc_color}; background: transparent;")
-        self.action_hint.setStyleSheet(f"color: {hint_color}; background: transparent;")
-        self.hint_more.setStyleSheet(f"color: {hint_color}; background: transparent;")
-        self.fav.setStyleSheet(
-            f"color: {'#ffcf4d' if self.item.favorite else hint_color}; background: transparent;"
-        )
-        self.fav.setText("★" if self.item.favorite else "☆")
+        _set_text_color(self.title, title_color)
+        _set_text_color(self.subtitle, sub_color)
+        _set_text_color(self.desc, desc_color)
+        _set_text_color(self.action_hint, hint_color)
+        _set_text_color(self.hint_more, hint_color)
+        self.refresh_favorite()
 
-        for chip in self.findChildren(TagChip):
-            chip._dark = dark
-            chip.setStyleSheet(
-                f"color: {'rgba(235,240,250,190)' if dark else 'rgba(40,52,72,180)'};"
-                "background: transparent; padding: 0 2px;"
-            )
+        for chip in self._chips:
+            chip.set_dark(dark)
 
         self.update()
 
+    def refresh_favorite(self) -> None:
+        hint = QColor(self._hint_color(self._hover > 0.5))
+        color = QColor("#ffcf4d") if self.item.favorite else hint
+        _set_text_color(self.fav, color)
+        self.fav.setText("★" if self.item.favorite else "☆")
+        self._fav_shown = self.item.favorite
+
     def set_dark(self, dark: bool, card_opacity: float | None = None) -> None:
-        self._apply_theme(dark, card_opacity if card_opacity is not None else self._card_opacity)
+        opacity = card_opacity if card_opacity is not None else self._card_opacity
+        if dark == self._dark and opacity == self._card_opacity:
+            return
+        self._apply_theme(dark, opacity)
+
+    def update_item(self, item: Item) -> None:
+        """复用卡片时同步数据；内容没变就只切一下收藏状态。"""
+        self.item = item
+        if self._content_signature() != self._sig:
+            self._apply_metrics()
+            self._sync_content()
+        if item.favorite != self._fav_shown:
+            self.refresh_favorite()
 
     def refresh(self) -> None:
         """数据被外部改动后刷新显示。"""
@@ -391,23 +470,30 @@ class ItemCard(QFrame):
 
     hoverProgress = Property(float, get_hover, set_hover)
 
+    def _ensure_anim(self) -> QPropertyAnimation:
+        if self._anim is None:
+            self._anim = QPropertyAnimation(self, b"hoverProgress", self)
+            self._anim.setDuration(150)
+            self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        return self._anim
+
     def _set_hint_emphasis(self, on: bool) -> None:
         """悬停时把底部操作文字提亮，主操作再加粗一档，一眼看到能点什么。"""
-        color = self._hint_color(on)
-        style = f"color: {color}; background: transparent;"
+        color = QColor(self._hint_color(on))
         # 同字号换字重，行高不变，不会引起重排
         self.action_hint.setFont(
             self._font(8.5, QFont.DemiBold if on else QFont.Normal)
         )
-        self.action_hint.setStyleSheet(style)
-        self.hint_more.setStyleSheet(style)
+        _set_text_color(self.action_hint, color)
+        _set_text_color(self.hint_more, color)
         if not self.item.favorite:
-            self.fav.setStyleSheet(style)
+            _set_text_color(self.fav, color)
 
     def enterEvent(self, event):
-        self._anim.stop()
-        self._anim.setEndValue(1.0)
-        self._anim.start()
+        anim = self._ensure_anim()
+        anim.stop()
+        anim.setEndValue(1.0)
+        anim.start()
         self._set_hint_emphasis(True)
         super().enterEvent(event)
 
@@ -416,9 +502,10 @@ class ItemCard(QFrame):
         # 这时不该取消悬停态，否则光标一碰星标整个卡片就暗下去
         if self.rect().contains(self.mapFromGlobal(QCursor.pos())):
             return
-        self._anim.stop()
-        self._anim.setEndValue(0.0)
-        self._anim.start()
+        if self._anim is not None:
+            self._anim.stop()
+            self._anim.setEndValue(0.0)
+            self._anim.start()
         self._set_hint_emphasis(False)
         super().leaveEvent(event)
 
@@ -437,8 +524,15 @@ class ItemCard(QFrame):
 
     # ---------- 交互 ----------
 
-    def mouseReleaseEvent(self, event):
+    def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
+            self._pressed = True
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        was_pressed = self._pressed
+        self._pressed = False
+        if event.button() == Qt.LeftButton and was_pressed:
             self.activated.emit(self.item)
         super().mouseReleaseEvent(event)
 

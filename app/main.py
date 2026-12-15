@@ -7,7 +7,7 @@ import sys
 from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtWidgets import QApplication
 
-from . import APP_NAME, APP_VERSION
+from . import APP_NAME, APP_TITLE, APP_VERSION
 from .config import Config
 from .store import Store
 from .ui.window import create_window, make_app_icon
@@ -78,7 +78,7 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
-    app.setApplicationDisplayName(APP_NAME)
+    app.setApplicationDisplayName(APP_TITLE)
     app.setApplicationVersion(APP_VERSION)
     app.setFont(_pick_font())
     # 设在应用上，任务栏才认；只设在窗口上有些情况下不生效

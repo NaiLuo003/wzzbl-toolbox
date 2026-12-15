@@ -2,8 +2,10 @@
 """应用配置：主题、背景、界面偏好，持久化到 config.json。"""
 from __future__ import annotations
 
+import copy
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,8 @@ BACKGROUNDS_DIR = ROOT / "backgrounds"
 
 THEMES = ("light", "dark", "auto")
 BG_MODES = ("color", "image", "video")
+DEFAULT_BACKGROUND = "backgrounds/default.jpg"
+_HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 DEFAULTS: dict[str, Any] = {
     "theme": "dark",            # light | dark | auto
@@ -22,9 +26,10 @@ DEFAULTS: dict[str, Any] = {
     "cardOpacity": 0.62,        # 卡片不透明度 0.2 ~ 0.95
     "view": "grid",             # grid | list
     "background": {
-        "mode": "color",        # color | image | video
-        "source": "",           # 绝对路径，或留空使用内置渐变
-        "dim": 0.40,            # 遮罩强度，越大越暗（浅色主题下越亮）
+        "mode": "image",        # color | image | video
+        # 相对路径按 app_root() 解析；打包/换机器时也能找到内置背景
+        "source": DEFAULT_BACKGROUND,
+        "dim": 0.50,            # 遮罩强度，越大越暗（浅色主题下越亮）
         "blur": 0,              # 图片模糊半径 0 ~ 48
         "loop": True,           # 视频循环播放（背景视频始终静音）
     },
@@ -33,13 +38,18 @@ DEFAULTS: dict[str, Any] = {
 
 
 def _merge(base: dict, override: dict) -> dict:
-    """把 override 合并进 base，缺失的键用默认值补齐。"""
-    out = dict(base)
+    """把 override 合并进 base，缺失的键用默认值补齐。
+
+    必须深拷贝 base：否则嵌套的 background / window 会和 DEFAULTS 共用同一个
+    dict，修改某个 Config 实例的窗口大小或背景参数会顺手改掉全局默认值，
+    下一个 Config 实例就读到脏默认值了。
+    """
+    out = copy.deepcopy(base)
     for key, value in (override or {}).items():
         if isinstance(value, dict) and isinstance(out.get(key), dict):
             out[key] = _merge(out[key], value)
         else:
-            out[key] = value
+            out[key] = copy.deepcopy(value)
     return out
 
 
@@ -58,14 +68,16 @@ class Config:
 
     def __init__(self, path: Path = CONFIG_FILE):
         self.path = path
-        self.data = _merge(DEFAULTS, self._read())
+        raw = self._read()
+        self.data = _merge(DEFAULTS, raw)
         self._normalize()
 
     def _read(self) -> dict:
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
             return {}
+        return data if isinstance(data, dict) else {}
 
     def _normalize(self) -> None:
         """把非法值拉回默认。
@@ -76,7 +88,10 @@ class Config:
         if self.data.get("theme") not in THEMES:
             self.data["theme"] = DEFAULTS["theme"]
 
-        bg = self.data.setdefault("background", dict(DEFAULTS["background"]))
+        bg = self.data.get("background")
+        if not isinstance(bg, dict):
+            bg = copy.deepcopy(DEFAULTS["background"])
+            self.data["background"] = bg
         if bg.get("mode") not in BG_MODES:
             bg["mode"] = "color"
         if not isinstance(bg.get("source"), str):
@@ -88,10 +103,14 @@ class Config:
         self.data["cardOpacity"] = _clamp(
             self.data.get("cardOpacity"), 0.2, 0.95, DEFAULTS["cardOpacity"]
         )
-        if not isinstance(self.data.get("themeColor"), str):
+        color = self.data.get("themeColor")
+        if not isinstance(color, str) or not _HEX_COLOR.match(color):
             self.data["themeColor"] = DEFAULTS["themeColor"]
 
-        window = self.data.setdefault("window", dict(DEFAULTS["window"]))
+        window = self.data.get("window")
+        if not isinstance(window, dict):
+            window = copy.deepcopy(DEFAULTS["window"])
+            self.data["window"] = window
         window["width"] = int(_clamp(window.get("width"), 900, 10000, 1340))
         window["height"] = int(_clamp(window.get("height"), 600, 10000, 880))
 
@@ -117,6 +136,7 @@ class Config:
     def background(self) -> dict:
         return self.data["background"]
 
-    def set_background(self, **kwargs) -> None:
+    def set_background(self, save: bool = True, **kwargs) -> None:
         self.data["background"].update(kwargs)
-        self.save()
+        if save:
+            self.save()
